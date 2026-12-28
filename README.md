@@ -33,13 +33,17 @@ DSH Desktop 关窗口只是收进 Dock，真正退出或重启要走菜单栏；
 - **重启前自动清理登录 cookie，不会越用越登不上**：宿主每次启动都会下发一个**新名字**的 `dsh-auth-*` cookie，旧的一个都不清；cookie 不区分端口，所有端口上的宿主共用同一批。攒到 71 条时 `Cookie` 请求头达 16.1 KB，越过 Node 默认的 16 KB 上限，宿主回 431、桌面壳报 `Web authentication failed`（实测，重启越频繁越快）。插件在应用退出后、新实例拉起前把旧的删到只剩最近三条，同步完成，约 30ms。
 - **悬停即展开，无需点击**：鼠标移到电源按钮上面板就出现，移开自动收起（按钮和菜单之间留 220ms 过渡，不会一离开就闪没）；点击仍可把焦点交给按钮，接着用 `↑` / `↓` / `Enter` 操作。弹窗或执行遮罩期间不会误展开。
 - **空会话也显示**：欢迎页和对话内使用同一个挂载位置，透明无底色，不会破坏主题，也不会出现两个按钮。
-- **四项操作**：白色圆角卡片、悬浮阴影、左侧线性图标 + 右侧文本，不塞多余入口；按破坏性从小到大排，误触最多落到「刷新」。
+- **四项 + 一个二级菜单**：刷新 / 重启 / 定时 / 关闭；「重启」和「关闭」各带二级菜单：「重启」展开「重启会话 / 重启 DSH」，「关闭」展开「关闭会话 / 关闭 DSH」（悬浮、点击、→、回车均可展开），白色圆角卡片、悬浮阴影、左侧线性图标 + 右侧文本，按破坏性从小到大排，误触最多落到「刷新」。
+- **菜单不会跑出窗口**：它是渲染层里的 DOM 卡片，Electron 不会让它溢出到窗口外（能溢出的是系统级原生菜单，插件够不到主进程）。所以主菜单贴着按钮右缘、二级菜单**往左长**——贴着主菜单左缘再往左一格弹出，竖直方向跟「关闭」那一项对齐；左边实在放不下才退到与主菜单重叠。宽高都按实测尺寸夹在窗口内。
 - **刷新**：只重载这一层页面，应用和 Host 都不动。**点之前会先比对插件文件**：如果某个 `client.js` 在你打开页面之后被改过，刷新会让它（及同组的条目）加载失败，这时会弹框列出改动的插件，建议改走重启。
+- **关闭 → 关闭会话**：只让宿主放开这条会话的写租约（`session.lock` 是单写者的，宿主开着就一直持有），**不删文件、不动对话内容**，别的会话和应用都不受影响。关掉之后宿主会把这条会话从内存里摘掉，它变成一条**冷会话**：列表是磁盘投影（`sessionQuery.listSessions` 先读落盘的 header，再用内存里的实时状态覆盖），而冷会话本来就会照常列出来——重启后侧栏能看到昨天所有会话就是证据，所以这一行**不会因为 detach 被删掉**。变的是当前那个标签页：它跟会话的实时连接断了，重新打开（重新 attach、从磁盘读）就接着能用。四步：`sessions.flush` 落盘 → `sessions.store.get(id).detach()` 摘掉 entered 记录（派发 `session/disposed`）→ 等 `sessionPersistence.retirements` 收完尾 → 用 `open(id,'write')` 探一次，拿到写所有权才算成功（200ms × 12 次）。少了第三步，持久层的收尾 drain 会把会话目录按旧 header 挂回去。**正在回答的会话不让关**（返回 409：等它跑完，或用「重启」打断）——detach 会打断那一轮，agent 还可能往已经关掉的写句柄里写。
+- **关闭 → 重启会话**：先执行上面「关闭会话」的四步（落盘、释放写锁、从内存摘除），然后**直接刷新页面**。刷新会重建全部前端状态，走 DSH 启动时的恢复流程（`dsh.sessions.current` 指针 → `session/follow` 带 activation → 宿主 `promote`），和重启 DSH 打开会话同一条路径，只是不重启宿主本身。**对话内容不丢**（文件没动），宿主里那条会话对象是新建的，内存膨胀随之清掉。
+  - 为什么不做「关完立刻 `openSession`、不刷新」：实测三次都出问题——`openSession` 只切视图不激活 agent（界面「会话不可用」）；复位后再开则出现「界面能打字、一发消息就报 `cannot append outside a SessionStore`」。前端那套接口的状态和宿主侧关闭不同步，只有刷新是确定的。
 - **重启**：结束整个应用，等旧端口释放后用原可执行文件重新拉起，窗口自动回来。
 - **定时**：点开一个居中的弹窗，先填分钟数，再从三种里选一种 ——「N 分钟后关闭」（到点才关，期间照常用）、「N 分钟后重启」（到点关掉再开）、「现在关闭，N 分钟后启动」（立刻关，过一会儿自己回来）。弹窗会显示换算出的执行时刻，打开时焦点已在输入框里、直接打字就能改；有定时在等的时候，弹窗里多一行「取消已设定的定时」。Esc 或点背景关闭。排定之后**按钮正下方出现一个倒计时胶囊**（「3:43 后关闭」，右侧一个 × 直接取消），每秒跳；电源按钮右上角另有一个小圆点，菜单打开时胶囊让位、圆点还在。页面刷新后靠 `/config` 恢复，不用重新设。
-- **关闭**：结束整个 DeepSeek Harness 桌面应用（Electron 主进程 + Host），不重新启动。
+- **关闭 → DSH**：结束整个 DeepSeek Harness 桌面应用（Electron 主进程 + Host），不重新启动。
 - **重启会验证真的回来了**：新进程必须**注册到 macOS 窗口服务器**（`lsappinfo`）并活过启动宽限期，才算成功；只是「进程还在」不算。
-- **键盘可用**：`↑` / `↓` / `Home` / `End` 在四项间移动，`Enter` / 空格执行，`Esc` 关闭，点菜单外部也能关。
+- **键盘可用**：`↑` / `↓` / `Home` / `End` 在主菜单四项间移动，`Enter` / 空格执行；在「关闭」上按 `→` 或回车展开二级菜单并聚焦第一项，`←` 退回，`Esc` 先收二级、再收主菜单，点菜单外部也能关。
 - **执行反馈**：点击后整页盖一层半透明遮罩，显示「正在关闭DSH…」/「正在重启DSH…」。
 - **有配置页**：插件管理页里这一行带一个配置控件，打开就是自己的页面（`#/panel/plugins/dsh-power-menu-mac/dsh-power-menu-mac`）。分钟数、提示词开关、自定义文本都在里面，改完点保存才写入。
 - **顺带管住模型的嘴**：插件会向系统提示词注入一句「DSH 的重启与关闭由用户自己通过电源菜单完成，不要询问也不要主动提议」。装了电源菜单的人自己两下就点完了，模型再问一轮只是废话。**只在桌面宿主生效**——`dsh web` 上没有这个按钮，那段话会整段丢弃，不会给出错误指引。
@@ -268,18 +272,21 @@ lsappinfo find pid=<新进程>
 
 ### 接口
 
-Host 半注册四个仅限本机回环的接口：
+Host 半注册的接口都只在本机回环地址上应答：
 
 ```text
 POST /api/dsh-power-menu-mac/shutdown
 POST /api/dsh-power-menu-mac/restart
+POST /api/dsh-power-menu-mac/close-session   {"sessionId":"…"} 放开这条会话的写租约，不动文件
 GET  /api/dsh-power-menu-mac/health
 GET  /api/dsh-power-menu-mac/plan
+GET  /api/dsh-power-menu-mac/bundles
+GET  /api/dsh-power-menu-mac/config
 ```
 
 ## 安全
 
-- 四个接口只接受回环地址（`127.0.0.1` / `::1`），校验 `Host` 必须是本机，拒绝 `sec-fetch-site: cross-site`，带 `Origin` 时必须与本机同源。
+- 所有接口只接受回环地址（`127.0.0.1` / `::1`），校验 `Host` 必须是本机，拒绝 `sec-fetch-site: cross-site`，带 `Origin` 时必须与本机同源。
 - 没有鉴权令牌的第三方网页无法跨站触发关机/重启。
 - 只支持桌面版；`dsh web` 下接口返回 409，不会去杀别的进程。
 - 关机/重启时只清理**本应用自己的进程**（Electron 主进程的渲染/GPU/工具子进程）。宿主（`dsh` host）在 DSH 终端里被启动的其它子进程——第二个 `dsh web` 实例、dev server、构建任务——**默认不碰**；需要旧行为时设 `DSH_POWER_MENU_KILL_HOST_CHILDREN=1`。
@@ -370,7 +377,7 @@ A macOS port of [dsh-power-menu](https://github.com/xichen-62/dsh-power-menu) (M
 - **刷新** — reload the renderer only; the app and its Host keep running, so this replaces the usual "restart just to refresh" habit.
 - **重启** — quit and relaunch the app, so the window comes back automatically.
 - **定时** — a modal: pick minutes, then 关闭 after N / 重启 after N / quit now and come back after N. A waiting schedule can be cancelled from the same panel.
-- **关闭** — quit the whole desktop app (no relaunch).
+- **关闭 → DSH** — quit the whole desktop app (no relaunch).
 
 The Windows build drove `taskkill` and PowerShell; this one drives POSIX `ps` / `kill` / `lsappinfo`. The meaningful difference: a restart is only reported as successful once the new process has **registered with the macOS window server** (`lsappinfo find pid=…`) and survived a 1-second startup grace — "the process is still alive" is not accepted as proof, which is all the original could check on macOS. The helper's own waits are conditional and short; the remaining time is the host flushing session logs on the way out, which is deliberately not skipped with `SIGKILL`.
 
